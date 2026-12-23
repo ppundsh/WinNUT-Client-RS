@@ -1,5 +1,7 @@
-use crate::nut::client::NutClient;
+use crate::nut::client::{LoginState, NutClient};
 use crate::nut::models::{NutConfig, UpsData};
+use crate::shutdown::{forced_shutdown, Clock, Now, Reason, ShutdownConfig, ShutdownTracker, Step};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex;
@@ -7,17 +9,64 @@ use tokio::sync::Mutex;
 use log::{error, info, warn};
 
 // We need a thread-safe wrapper for the client
-pub struct NutState(pub Arc<Mutex<Option<NutClient>>>);
+pub struct NutState(pub Arc<Mutex<Option<NutClient>>>, pub ConnectOrder);
+
+/// Order of the [`connect_nut`] calls. An attempt can take seconds, so one started with older
+/// settings may finish after a newer one and must not replace its client.
+#[derive(Default)]
+pub struct ConnectOrder(AtomicU64);
+
+impl ConnectOrder {
+    /// Takes the number of a new attempt.
+    fn start(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Puts `value` into `slot` unless a newer attempt than `ticket` has started, in which case
+    /// it is handed back. The caller holds the lock of `slot`.
+    fn store<T>(&self, ticket: u64, slot: &mut Option<T>, value: T) -> Result<(), T> {
+        if self.0.load(Ordering::SeqCst) != ticket {
+            return Err(value);
+        }
+        *slot = Some(value);
+        Ok(())
+    }
+}
 pub struct DbState(pub Arc<Mutex<Option<crate::db::NutDB>>>);
 
 #[derive(Default)]
-pub struct ShutdownTracker {
-    pub pending: bool,
-    pub countdown_remaining: u64,
-    pub action_type: String,
+pub struct ShutdownState(pub Arc<Mutex<Countdown>>);
+
+/// The tracker and the clock that drives it. The clock outlives a polling task, so that no time
+/// is lost when polling is started again.
+#[derive(Default)]
+pub struct Countdown {
+    tracker: ShutdownTracker,
+    clock: Clock,
+    /// The UPS that was polled last, see [`NutClient::source`].
+    source: Option<String>,
 }
 
-pub struct ShutdownState(pub Arc<Mutex<ShutdownTracker>>);
+impl Countdown {
+    /// Takes note of the UPS that was just polled (`None` without a client), advances the clock
+    /// and returns the seconds to pass on to the tracker.
+    fn tick(&mut self, source: Option<String>) -> u64 {
+        if let Some(source) = source {
+            if self.source.as_ref().is_some_and(|last| *last != source) {
+                self.tracker.outdate();
+            }
+            self.source = Some(source);
+        }
+        let elapsed = self.clock.step(Now::read());
+        if elapsed.slept {
+            if self.tracker.is_counting() {
+                info!("The computer was asleep. The countdown waits for a new reading.");
+            }
+            self.tracker.outdate();
+        }
+        elapsed.seconds
+    }
+}
 
 /// Handle of the running background polling task. Starting polling again (e.g. after
 /// "Apply Settings") aborts the previous task, so there is never more than one poller
@@ -74,13 +123,20 @@ fn create_status_icon(r: u8, g: u8, b: u8) -> tauri::image::Image<'static> {
 
 #[tauri::command]
 pub async fn connect_nut(state: State<'_, NutState>, config: NutConfig) -> Result<String, String> {
+    let ticket = state.1.start();
     let mut client = NutClient::new(config);
-    match client.connect().await {
-        Ok(_) => {
-            let mut state_val = state.0.lock().await;
-            *state_val = Some(client);
-            Ok("Connected".to_string())
-        }
+    let result = client.connect().await;
+    // Kept even if the connection failed: the background polling reconnects with it, and it
+    // must not go on using the previous settings.
+    let stored = state.1.store(ticket, &mut *state.0.lock().await, client);
+    let superseded = stored.is_err();
+    if let Err(mut old) = stored {
+        // Outside the lock: the LOGOUT must not delay the polling.
+        let _ = old.disconnect().await;
+    }
+    match result {
+        Ok(_) if superseded => Err("Superseded by newer connection settings".to_string()),
+        Ok(_) => Ok("Connected".to_string()),
         Err(e) => Err(format!("Connection failed: {e}")),
     }
 }
@@ -140,37 +196,62 @@ pub async fn test_nut_connection(config: NutConfig, ups_name: String) -> Result<
     })
 }
 
-#[tauri::command]
-pub async fn disconnect_nut(state: State<'_, NutState>) -> Result<String, String> {
-    let mut state_val = state.0.lock().await;
-    if let Some(mut client) = state_val.take() {
-        let _ = client.disconnect().await;
-    }
-    Ok("Disconnected".to_string())
-}
-
-#[tauri::command]
-pub async fn get_ups_data(state: State<'_, NutState>, ups_name: String) -> Result<UpsData, String> {
-    let mut state_val = state.0.lock().await;
-    if let Some(client) = state_val.as_mut() {
-        match client.get_ups_data(&ups_name).await {
-            Ok(data) => Ok(data),
-            Err(e) => Err(format!("Failed to get data: {e}")),
-        }
-    } else {
-        Err("Not connected".to_string())
-    }
-}
-
-#[derive(serde::Deserialize, Clone, Debug)]
+/// Payload of the `shutdown-warning` event.
+#[derive(serde::Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
-pub struct ShutdownConfig {
-    pub enabled: bool,
-    pub battery_threshold: u32,
-    pub runtime_threshold: u32,
-    pub stop_type: String,
-    #[serde(rename = "delaySeconds")]
-    pub timer_sec: u64,
+struct ShutdownWarning {
+    seconds: u64,
+    reason: Reason,
+}
+
+/// Turns a [`Step`] into events and performs the stop action. Called with the tracker locked, so
+/// that the events cannot interleave with those of [`abort_system_stop`].
+fn apply_step(app: &AppHandle, tracker: &ShutdownTracker, step: Step, clear_reason: &str) {
+    let warn_screen = |seconds| {
+        // Always there with a countdown on the screen.
+        if let Some(reason) = tracker.reason() {
+            let _ = app.emit("shutdown-warning", ShutdownWarning { seconds, reason });
+        }
+    };
+    match step {
+        Step::Warn(remaining) => warn_screen(remaining),
+        Step::Execute(action) => {
+            warn_screen(0);
+            info!("Countdown reached 0. Executing system stop: {}", action);
+            // No logout: the server goes on waiting until it sees the connection end.
+            tokio::spawn(async move {
+                if let Err(e) = trigger_system_stop(action, 0).await {
+                    error!("CRITICAL: Failed to execute system stop: {}", e);
+                }
+            });
+        }
+        Step::Clear => {
+            info!("{clear_reason}");
+            let _ = app.emit("shutdown-cancelled", ());
+        }
+        Step::Nothing => {}
+    }
+}
+
+/// Writes a change of the login state to the log.
+fn log_login_state(state: &LoginState) {
+    const NOT_WAITED_FOR: &str = "the server does not wait for this computer during a shutdown";
+    match state {
+        LoginState::Off => {}
+        LoginState::LoggedIn => info!(
+            "Logged in to the NUT server: it waits for this computer during a forced shutdown."
+        ),
+        LoginState::NoCredentials => {
+            info!("Not logged in without a user name and password: {NOT_WAITED_FOR}.")
+        }
+        LoginState::Waiting => info!("Not logged in to the NUT server yet: {NOT_WAITED_FOR}."),
+        LoginState::Rejected(code) => {
+            warn!("The NUT server rejected the login ({code}): {NOT_WAITED_FOR}.")
+        }
+        LoginState::NoAnswer => {
+            warn!("No answer to the login from the NUT server: {NOT_WAITED_FOR}.")
+        }
+    }
 }
 
 #[tauri::command]
@@ -203,62 +284,29 @@ pub async fn start_background_polling(
         let mut last_log_time = std::time::Instant::now();
         let mut last_logged_data: Option<UpsData> = None;
         let mut first_run = true;
+        let mut last_login: Option<LoginState> = None;
 
         loop {
             interval.tick().await;
 
-            // Scope for lock with Auto-Reconnect Watchdog & Timeout
-            let data_result = {
+            // The lock is taken for the poll, and again for the login after the reading has been
+            // handled: a login without an answer must not delay the shutdown decision. The poll
+            // and the login together end within 10 seconds.
+            let not_logged_in = if shutdown_config.enabled {
+                LoginState::Waiting
+            } else {
+                LoginState::Off
+            };
+            let (source, data_result) = {
                 let mut guard = state_arc.lock().await;
                 if let Some(client) = guard.as_mut() {
-                    // Add timeout to prevent locking for too long
-                    match tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
-                        client.get_ups_data(&ups_name),
-                    )
-                    .await
-                    {
-                        Ok(inner_result) => match inner_result {
-                            Ok(data) => Ok(data),
-                            Err(e) => {
-                                warn!("Watchdog: Failed to get data: {}", e);
-                                // Attempt reconnect logic
-                                match client.connect().await {
-                                    Ok(_) => {
-                                        info!("Watchdog: Reconnected.");
-                                        // Retry once
-                                        match tokio::time::timeout(
-                                            std::time::Duration::from_secs(2),
-                                            client.get_ups_data(&ups_name),
-                                        )
-                                        .await
-                                        {
-                                            Ok(Ok(data)) => Ok(data),
-                                            _ => {
-                                                Err(format!("Fetch failed after reconnect: {}", e))
-                                            }
-                                        }
-                                    }
-                                    Err(re_err) => {
-                                        error!("Watchdog: Reconnect failed: {}", re_err);
-                                        Err(format!("Disconnected: {}", e))
-                                    }
-                                }
-                            }
-                        },
-                        Err(_) => {
-                            error!("Watchdog: UPS data fetch timed out (lock held too long?)");
-                            // Force disconnect or just error out?
-                            // If we time out, the socket might be stuck.
-                            // Ideally we should drop the connection.
-                            let _ = client.disconnect().await;
-                            Err("Timeout".to_string())
-                        }
-                    }
+                    let source = client.source(&ups_name);
+                    (Some(source), client.poll(&ups_name).await)
                 } else {
-                    Err("Not connected".to_string())
+                    (None, Err("Not connected".to_string()))
                 }
             };
+            let read = data_result.is_ok();
 
             match data_result {
                 Ok(data) => {
@@ -267,56 +315,66 @@ pub async fn start_background_polling(
                     }
 
                     // --- Shutdown Logic ---
-                    if shutdown_config.enabled {
-                        let mut sd_guard = shutdown_arc.lock().await;
+                    // Also called while the feature is disabled, so that it clears the screen.
+                    {
+                        let mut countdown = shutdown_arc.lock().await;
+                        let elapsed_sec = countdown.tick(source.clone());
+                        let was_counting = countdown.tracker.is_counting();
+                        let old_reason = countdown.tracker.reason();
+                        let step = countdown.tracker.reading(
+                            data.battery_charge,
+                            data.battery_runtime,
+                            &data.status,
+                            &shutdown_config,
+                            elapsed_sec,
+                        );
 
-                        let bat_charge = data.battery_charge.unwrap_or(100.0);
-                        let bat_critical = bat_charge < shutdown_config.battery_threshold as f64;
-
-                        let runtime_val = data.battery_runtime.unwrap_or(f64::MAX);
-                        let runtime_critical =
-                            runtime_val < shutdown_config.runtime_threshold as f64;
-
-                        if bat_critical || runtime_critical {
-                            if !sd_guard.pending {
-                                info!(
-                                    "Shutdown Triggered! Battery: {}%, Runtime: {}s",
-                                    bat_charge, runtime_val
-                                );
-                                sd_guard.pending = true;
-                                sd_guard.countdown_remaining = shutdown_config.timer_sec;
-                                sd_guard.action_type = shutdown_config.stop_type.clone();
-                            }
-
-                            // Emit warning
-                            let _ = app.emit("shutdown-warning", sd_guard.countdown_remaining);
-
-                            if sd_guard.countdown_remaining == 0 {
-                                info!(
-                                    "Countdown reached 0. Executing system stop: {}",
-                                    sd_guard.action_type
-                                );
-                                // Execute
-                                let action = sd_guard.action_type.clone();
-                                tokio::spawn(async move {
-                                    if let Err(e) = trigger_system_stop(action, 0).await {
-                                        error!("CRITICAL: Failed to execute system stop: {}", e);
-                                    }
-                                });
-                                sd_guard.pending = false;
+                        let started =
+                            !was_counting && matches!(step, Step::Warn(_) | Step::Execute(_));
+                        let reason = countdown.tracker.reason();
+                        // The values can keep a countdown going that something else started.
+                        let taken_over =
+                            was_counting && reason == Some(Reason::Values) && old_reason != reason;
+                        // A request of the server can also take over a running countdown.
+                        if reason == Some(Reason::ForcedShutdown)
+                            && (started || old_reason != reason)
+                        {
+                            info!("Shutdown Triggered! The server requests a shutdown (FSD).");
+                        } else if started || taken_over {
+                            let event = if started {
+                                "Shutdown Triggered!"
                             } else {
-                                sd_guard.countdown_remaining = sd_guard
-                                    .countdown_remaining
-                                    .saturating_sub(interval_ms / 1000);
-                            }
-                        } else {
-                            // Conditions met (Power restored or charged enough)
-                            if sd_guard.pending {
-                                info!("Power conditions restored. Shutdown cancelled.");
-                                sd_guard.pending = false;
-                                let _ = app.emit("shutdown-cancelled", ());
-                            }
+                                "The countdown goes on because of the values."
+                            };
+                            info!(
+                                "{event} Battery: {}%, Runtime: {}s",
+                                data.battery_charge.unwrap_or(100.0),
+                                data.battery_runtime.unwrap_or(f64::MAX)
+                            );
                         }
+
+                        let clear_reason = if !shutdown_config.enabled {
+                            "Automatic shutdown disabled. Countdown cleared."
+                        } else {
+                            match old_reason {
+                                Some(Reason::ConnectionLost) => {
+                                    "Connection restored. Shutdown cancelled."
+                                }
+                                // The request is still there after the stop it led to.
+                                Some(Reason::ForcedShutdown) if !was_counting => {
+                                    "System stop already requested. Countdown cleared."
+                                }
+                                // Still requested: the countdown was for an outdated request.
+                                Some(Reason::ForcedShutdown) if forced_shutdown(&data.status) => {
+                                    "The shutdown request is from before a sleep or from another UPS. Shutdown cancelled."
+                                }
+                                Some(Reason::ForcedShutdown) => {
+                                    "The server withdrew its shutdown request. Shutdown cancelled."
+                                }
+                                _ => "Power conditions restored. Shutdown cancelled.",
+                            }
+                        };
+                        apply_step(&app, &countdown.tracker, step, clear_reason);
                     }
 
                     // Log to DB Logic
@@ -414,7 +472,45 @@ pub async fn start_background_polling(
                 Err(e) => {
                     warn!("UPS poll failed: {}", e);
                     let _ = app.emit("ups-error", e);
+
+                    // A running countdown goes on without readings.
+                    let mut countdown = shutdown_arc.lock().await;
+                    let elapsed_sec = countdown.tick(source.clone());
+                    let was_counting = countdown.tracker.is_counting();
+                    let step = countdown.tracker.no_reading(&shutdown_config, elapsed_sec);
+                    // Without a reading only a lost connection starts a countdown.
+                    if !was_counting && matches!(step, Step::Warn(_) | Step::Execute(_)) {
+                        info!("Shutdown Triggered! Connection lost while the UPS was on battery.");
+                    }
+                    let clear_reason = if !shutdown_config.enabled {
+                        "Automatic shutdown disabled. Countdown cleared."
+                    } else if was_counting {
+                        "Shutdown on a lost connection disabled. Countdown cleared."
+                    } else {
+                        "No UPS reading after the system stop request. Countdown cleared."
+                    };
+                    apply_step(&app, &countdown.tracker, step, clear_reason);
                 }
+            }
+
+            // Only after a reading, and only with the client that it came from.
+            let login = if read {
+                let mut guard = state_arc.lock().await;
+                match guard.as_mut() {
+                    Some(client) if source == Some(client.source(&ups_name)) => {
+                        client.keep_login(&ups_name, shutdown_config.enabled).await
+                    }
+                    _ => not_logged_in,
+                }
+            } else {
+                not_logged_in
+            };
+            if let Err(e) = app.emit("ups-login", &login) {
+                error!("Failed to emit ups-login: {e}");
+            }
+            if last_login.as_ref() != Some(&login) {
+                log_login_state(&login);
+                last_login = Some(login);
             }
         }
     });
@@ -576,13 +672,16 @@ pub async fn trigger_system_stop(action_type: String, delay_sec: u64) -> Result<
 }
 
 #[tauri::command]
-pub async fn abort_system_stop(shutdown_state: State<'_, ShutdownState>) -> Result<(), String> {
-    // Logic: Set pending = false
+pub async fn abort_system_stop(
+    app: AppHandle,
+    shutdown_state: State<'_, ShutdownState>,
+) -> Result<(), String> {
     {
         let mut guard = shutdown_state.0.lock().await;
-        if guard.pending {
+        if guard.tracker.cancel() {
             info!("User requested shutdown abort.");
-            guard.pending = false;
+            // Emitted under the lock so that it cannot interleave with the poller's events.
+            let _ = app.emit("shutdown-cancelled", ());
         }
     }
 
@@ -750,5 +849,24 @@ pub async fn clean_history_data(db_state: State<'_, DbState>) -> Result<usize, S
         db.cleanup_history().map_err(|e| e.to_string())
     } else {
         Err("Database not initialized".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConnectOrder;
+
+    #[test]
+    fn an_older_connect_attempt_does_not_store() {
+        let order = ConnectOrder::default();
+        let older = order.start();
+        let newer = order.start();
+        let mut slot = None;
+        // The older attempt finishes first, then again after the newer one.
+        assert_eq!(order.store(older, &mut slot, "older"), Err("older"));
+        assert_eq!(slot, None);
+        assert_eq!(order.store(newer, &mut slot, "newer"), Ok(()));
+        assert_eq!(order.store(older, &mut slot, "older"), Err("older"));
+        assert_eq!(slot, Some("newer"));
     }
 }

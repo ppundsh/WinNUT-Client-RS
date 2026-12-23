@@ -3,11 +3,9 @@ mod autostart;
 mod commands;
 pub mod db;
 pub mod nut;
-
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {name}! You've been greeted from Rust!")
-}
+pub mod shutdown;
+pub mod update_core;
+pub mod updater;
 
 use commands::NutState;
 use std::sync::Arc;
@@ -20,16 +18,12 @@ use tauri::Manager;
 
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_log::Builder::default().build())
-        .plugin(tauri_plugin_updater::Builder::default().build())
-        .plugin(tauri_plugin_process::init())
-        .manage(NutState(Arc::new(Mutex::new(None))))
+        .manage(NutState(Arc::new(Mutex::new(None)), Default::default()))
         .manage(commands::PollingState::default())
-        .manage(commands::ShutdownState(Arc::new(Mutex::new(
-            commands::ShutdownTracker::default(),
-        ))))
+        .manage(updater::UpdateState::default())
+        .manage(commands::ShutdownState::default())
         .setup(|app| {
             // Initialize Database
             let app_data_dir = app
@@ -94,10 +88,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            greet,
             commands::connect_nut,
-            commands::disconnect_nut,
-            commands::get_ups_data,
             commands::start_background_polling,
             commands::trigger_system_stop,
             commands::abort_system_stop,
@@ -112,8 +103,18 @@ pub fn run() {
             commands::test_nut_connection,
             commands::get_power_capabilities,
             autostart::autostart_status,
-            autostart::set_autostart
+            autostart::set_autostart,
+            updater::check_update,
+            updater::download_update,
+            updater::install_update,
+            updater::discard_update
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            // The process ends without dropping the state: delete a download that still waits.
+            if let tauri::RunEvent::Exit = event {
+                app.state::<updater::UpdateState>().discard();
+            }
+        });
 }

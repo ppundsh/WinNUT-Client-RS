@@ -6,17 +6,14 @@
     "main"
   ],
   "permissions": [
-    "core:default",
-    "opener:default",
-    "core:window:allow-close",
-    "core:window:allow-minimize",
+    "core:app:allow-version",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "core:window:allow-hide",
-    "core:window:allow-show",
-    "core:window:allow-set-focus",
+    "core:window:allow-minimize",
     "core:window:allow-start-dragging",
+    "notification:allow-is-permission-granted",
     "notification:allow-notify",
-    "notification:default",
-    "updater:default",
-    "process:default"
+    "notification:allow-request-permission"
   ]
 }

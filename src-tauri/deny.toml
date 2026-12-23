@@ -1,0 +1,10 @@
+# Used by scripts/run-checks.mjs (full): fails the check on RustSec advisories for the shipped Windows target.
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+version = 2
+yanked = "warn"
+# The default scope is "workspace", which silently skips advisories on indirect dependencies.
+unsound = "all"
+unmaintained = "all"

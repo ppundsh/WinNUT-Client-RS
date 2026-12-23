@@ -10,11 +10,11 @@ export default defineConfig({
       "@": path.resolve(__dirname, "./src"),
     },
   },
-  // Ensure Vite binds to all interfaces and uses a fixed port for Tauri
+  // Tauri needs a fixed port; only this computer can connect (devUrl uses localhost)
   server: {
     port: 1420,
     strictPort: true,
-    host: true,
+    host: "localhost",
   },
   clearScreen: false,
   // 1. prevent vite from obscuring rust errors

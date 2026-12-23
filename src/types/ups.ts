@@ -58,6 +58,11 @@ export interface ConnectionTest {
   auth: { kind: 'none' } | { kind: 'ok' } | { kind: 'rejected'; detail: string };
 }
 
+/** Payload of the `ups-login` event: whether this computer is logged in to the UPS on the NUT server. */
+export type LoginState =
+  | { kind: 'off' | 'noCredentials' | 'waiting' | 'loggedIn' | 'noAnswer' }
+  | { kind: 'rejected'; detail: string };
+
 export interface NutConfig {
   host: string;
   port: number;
@@ -74,6 +79,8 @@ export interface ShutdownConfig {
   runtimeThreshold: number; // seconds
   stopType: ShutdownType;
   delaySeconds: number;
+  connectionLostEnabled: boolean;
+  connectionLostSeconds: number;
 }
 
 export interface EventLog {
@@ -110,6 +117,7 @@ export interface UpsState {
   config: NutConfig | null; // Persisted connection settings
   shutdownConfig: ShutdownConfig; // Persistence for shutdown logic
   supportedCommands: string[]; // List of commands the UPS supports
+  loginState: LoginState | null; // Not persisted; null until the first `ups-login` event
   theme: 'system' | 'light' | 'dark' | 'catppuccin' | 'dracula' | 'nord' | 'monokai' | 'github-dark';
   language: LangSetting;
   /** Show metric cards the UPS does not report (as "--") instead of replacing them. */
@@ -124,6 +132,7 @@ export interface UpsState {
   setConfig: (config: NutConfig | null) => void;
   setShutdownConfig: (config: ShutdownConfig) => void;
   setSupportedCommands: (commands: string[]) => void;
+  setLoginState: (loginState: LoginState) => void;
   setTheme: (theme: 'system' | 'light' | 'dark' | 'catppuccin' | 'dracula' | 'nord' | 'monokai' | 'github-dark') => void;
   clearEvents: () => void;
 }

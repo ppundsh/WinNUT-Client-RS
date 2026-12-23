@@ -1,7 +1,8 @@
 import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
+import { createJSONStorage, persist } from 'zustand/middleware';
 import { UpsState, UpsData } from '../types/ups';
 import { resolveLang } from '../i18n/languages';
+import { NUMBER_SETTINGS, repairSettings } from '../lib/numberSetting';
 
 export const useUpsStore = create<UpsState>()(
   persist(
@@ -11,17 +12,20 @@ export const useUpsStore = create<UpsState>()(
       isConnected: false,
       lastUpdated: null,
       error: null,
-      ratedPower: 0,
-      fullLoadRuntime: 0,
+      ratedPower: NUMBER_SETTINGS.ratedPower.fallback,
+      fullLoadRuntime: NUMBER_SETTINGS.fullLoadRuntime.fallback,
       config: null,
       shutdownConfig: {
         enabled: false,
-        batteryThreshold: 30,
-        runtimeThreshold: 120,
+        batteryThreshold: NUMBER_SETTINGS.batteryThreshold.fallback,
+        runtimeThreshold: NUMBER_SETTINGS.runtimeThreshold.fallback,
         stopType: 'Shutdown',
-        delaySeconds: 15,
+        delaySeconds: NUMBER_SETTINGS.delaySeconds.fallback,
+        connectionLostEnabled: false,
+        connectionLostSeconds: NUMBER_SETTINGS.connectionLostSeconds.fallback,
       },
       supportedCommands: [],
+      loginState: null,
       theme: 'system',
       language: 'system',
       showEmptyMetrics: false,
@@ -93,6 +97,15 @@ export const useUpsStore = create<UpsState>()(
       setConfig: (config) => set({ config }),
       setShutdownConfig: (shutdownConfig) => set({ shutdownConfig }),
       setSupportedCommands: (supportedCommands) => set({ supportedCommands }),
+      // The event arrives on every poll: keep the current object when nothing changed.
+      setLoginState: (next) =>
+        set((state) => {
+          const prev = state.loginState;
+          const same =
+            prev?.kind === next.kind &&
+            (prev.kind !== 'rejected' || (next.kind === 'rejected' && prev.detail === next.detail));
+          return same ? state : { loginState: next };
+        }),
       setTheme: (theme) => set({ theme }),
       setLanguage: (language) => set({ language }),
       setShowEmptyMetrics: (showEmptyMetrics) => set({ showEmptyMetrics }),
@@ -100,6 +113,14 @@ export const useUpsStore = create<UpsState>()(
     }),
     {
       name: 'ups-storage',
+      // zustand 5.1 defaults to window.localStorage, which the tests (no window) do not have.
+      storage: createJSONStorage(() => localStorage),
+      // persist merges only the top level: fill shutdownConfig fields an older version did not save.
+      // Numbers an older version saved out of range are replaced by the defaults.
+      merge: (persisted, current) => {
+        const saved = repairSettings(persisted as Partial<UpsState> | undefined);
+        return { ...current, ...saved, shutdownConfig: { ...current.shutdownConfig, ...saved?.shutdownConfig } };
+      },
       partialize: (state) => ({
         ratedPower: state.ratedPower,
         fullLoadRuntime: state.fullLoadRuntime,

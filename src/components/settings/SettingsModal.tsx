@@ -1,6 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogFooter } from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogFooter, DialogDescription } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -9,16 +9,30 @@ import { Settings, Server, Shield, LayoutGrid, HardDrive } from 'lucide-react';
 import { ShutdownType } from "../../types/ups";
 import { toast } from 'sonner';
 import { useUpdater } from '../../hooks/useUpdater';
+import { useShutdownMonitor } from '../../hooks/useShutdownMonitor';
 import { Download, RefreshCw, RotateCw } from 'lucide-react';
 import { MdPalette } from "react-icons/md";
 import { FaMoon, FaSun, FaDesktop, FaCat, FaSnowflake, FaGhost, FaCode, FaGithub } from "react-icons/fa";
 import { getVersion } from '@tauri-apps/api/app';
 import { useT, describeError, LANGUAGES, type LangSetting } from '@/i18n';
+import { NUMBER_SETTINGS, parseNumberSetting, type NumberSetting } from '@/lib/numberSetting';
 import { Languages } from 'lucide-react';
 import type { AutostartStatus, ConnectionTest, PowerCapabilities } from '../../types/ups';
 
+// The number fields in screen order: the first invalid one gets the focus.
+const NUMBER_FIELDS: Record<NumberSetting, { id: string; tab: 'connection' | 'shutdown' }> = {
+  port: { id: 'port', tab: 'connection' },
+  ratedPower: { id: 'rated', tab: 'connection' },
+  fullLoadRuntime: { id: 'runtime', tab: 'connection' },
+  batteryThreshold: { id: 'batteryThreshold', tab: 'shutdown' },
+  runtimeThreshold: { id: 'runtimeThreshold', tab: 'shutdown' },
+  delaySeconds: { id: 'delaySeconds', tab: 'shutdown' },
+  connectionLostSeconds: { id: 'connectionLostSeconds', tab: 'shutdown' },
+};
+const ALL_NUMBERS = Object.keys(NUMBER_FIELDS) as NumberSetting[];
+
 export function SettingsModal() {
-  const { config, setConfig, setConnected, ratedPower, setRatedPower, fullLoadRuntime, setFullLoadRuntime, shutdownConfig, setShutdownConfig, setSupportedCommands, theme, setTheme, language, setLanguage, setError, showEmptyMetrics, setShowEmptyMetrics } = useUpsStore();
+  const { config, setConfig, ratedPower, setRatedPower, fullLoadRuntime, setFullLoadRuntime, shutdownConfig, setShutdownConfig, theme, setTheme, language, setLanguage, showEmptyMetrics, setShowEmptyMetrics } = useUpsStore();
   const tr = useT();
   const [open, setOpen] = useState(false);
   // Inline result of the last "Test & Connect" (cleared when the credentials change).
@@ -27,7 +41,13 @@ export function SettingsModal() {
   const [appVersion, setAppVersion] = useState("...");
 
   // Updater
-  const { status: updateStatus, error: updateError, progress: updateProgress, newVersion, checkUpdate, installUpdate, restartApp } = useUpdater();
+  const { status: updateStatus, error: updateError, progress: updateProgress, newVersion, notes: updateNotes, checkUpdate, downloadUpdate, installUpdate, discardUpdate } = useUpdater();
+  const cancelInstallRef = useRef<HTMLButtonElement>(null);
+  // Where the focus returns when the confirmation closes: it has no trigger of its own.
+  const installButtonRef = useRef<HTMLButtonElement>(null);
+  const settingsContentRef = useRef<HTMLDivElement>(null);
+  const settingsTriggerRef = useRef<HTMLButtonElement>(null);
+  const { countdown } = useShutdownMonitor();
 
   // Start with Windows: state read back from the registry by the backend (autostart.rs).
   const [autostart, setAutostart] = useState<AutostartStatus | null>(null);
@@ -104,6 +124,8 @@ export function SettingsModal() {
   // What "Test" (and a real trigger) will actually do: unavailable suspend states fall back to Shutdown.
   const testAction: ShutdownType = actionAvailable(stopType) ? stopType : 'Shutdown';
   const [delaySeconds, setDelaySeconds] = useState(shutdownConfig.delaySeconds.toString());
+  const [connectionLostEnabled, setConnectionLostEnabled] = useState(shutdownConfig.connectionLostEnabled);
+  const [connectionLostSeconds, setConnectionLostSeconds] = useState(shutdownConfig.connectionLostSeconds.toString());
 
   // Test Countdown State
   const [testCountdown, setTestCountdown] = useState<number | null>(null);
@@ -159,35 +181,115 @@ export function SettingsModal() {
     }
   }, [testCountdown, testAction]);
 
+  // Number fields rejected by the last check, and the one waiting to receive the focus.
+  const [invalidNumbers, setInvalidNumbers] = useState<ReadonlySet<NumberSetting>>(new Set());
+  const [focusNumber, setFocusNumber] = useState<NumberSetting | null>(null);
+
+  // Runs after the tab of the field has been rendered.
+  useEffect(() => {
+    if (focusNumber === null) return;
+    const { id } = NUMBER_FIELDS[focusNumber];
+    document.getElementById(id)?.focus();
+    document.getElementById(`${id}-error`)?.scrollIntoView({ block: 'nearest' });
+    setFocusNumber(null);
+  }, [focusNumber]);
+
+  const numberInputs: Record<NumberSetting, [string, (text: string) => void]> = {
+    port: [port, setPort],
+    ratedPower: [ratedPowerInput, setRatedPowerInput],
+    fullLoadRuntime: [fullLoadRuntimeInput, setFullLoadRuntimeInput],
+    batteryThreshold: [batteryThreshold, setBatteryThreshold],
+    runtimeThreshold: [runtimeThreshold, setRuntimeThreshold],
+    delaySeconds: [delaySeconds, setDelaySeconds],
+    connectionLostSeconds: [connectionLostSeconds, setConnectionLostSeconds],
+  };
+  // The wait time is not used (and cannot be edited) while its condition is off.
+  const isUnused = (name: NumberSetting) => name === 'connectionLostSeconds' && !connectionLostEnabled;
+
+  // The values of the named fields, or null after marking the invalid ones and going to the first.
+  const readNumbers = (names: NumberSetting[]) => {
+    const values = {} as Record<NumberSetting, number>;
+    const bad: NumberSetting[] = [];
+    for (const name of names) {
+      const value = parseNumberSetting(name, numberInputs[name][0]);
+      if (value !== null) values[name] = value;
+      else if (isUnused(name)) values[name] = shutdownConfig.connectionLostSeconds;
+      else bad.push(name);
+    }
+    setInvalidNumbers((prev) => new Set([...[...prev].filter((n) => !names.includes(n)), ...bad]));
+    if (bad.length === 0) return values;
+    setActiveTab(NUMBER_FIELDS[bad[0]].tab);
+    setFocusNumber(bad[0]);
+    return null;
+  };
+
+  const showsError = (name: NumberSetting) => invalidNumbers.has(name) && !isUnused(name);
+
+  const numberProps = (name: NumberSetting) => {
+    const { id } = NUMBER_FIELDS[name];
+    const [value, setValue] = numberInputs[name];
+    return {
+      id,
+      value,
+      onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
+        const text = e.target.value;
+        setValue(text);
+        if (parseNumberSetting(name, text) !== null) {
+          setInvalidNumbers((prev) => new Set([...prev].filter((n) => n !== name)));
+        }
+      },
+      'aria-invalid': showsError(name),
+      'aria-describedby': showsError(name) ? `${id}-error` : undefined,
+    };
+  };
+
+  // A row of its own under the input, inside the 4-column grid of the field.
+  const numberError = (name: NumberSetting) =>
+    showsError(name) && (
+      <p id={`${NUMBER_FIELDS[name].id}-error`} className="col-start-2 col-span-3 -mt-3 text-[10px] leading-snug text-red-600 dark:text-red-400">
+        {tr('settings.numberRange', { min: NUMBER_SETTINGS[name].min, max: NUMBER_SETTINGS[name].max })}
+      </p>
+    );
+
   const handleSave = async () => {
+    const numbers = readNumbers(ALL_NUMBERS);
+    if (!numbers) return;
+
     const newConfig = {
       host,
-      port: parseInt(port) || 3493,
+      port: numbers.port,
       username,
       password,
       ups_name: upsName.trim()
     };
     setConfig(newConfig);
-    setRatedPower(parseInt(ratedPowerInput) || 0);
-    setFullLoadRuntime(parseInt(fullLoadRuntimeInput) || 0);
+    setRatedPower(numbers.ratedPower);
+    setFullLoadRuntime(numbers.fullLoadRuntime);
 
     setShutdownConfig({
       enabled: shutdownEnabled,
-      batteryThreshold: parseInt(batteryThreshold) || 30,
-      runtimeThreshold: parseInt(runtimeThreshold) || 120,
+      batteryThreshold: numbers.batteryThreshold,
+      runtimeThreshold: numbers.runtimeThreshold,
       stopType,
-      delaySeconds: parseInt(delaySeconds) || 15,
+      delaySeconds: numbers.delaySeconds,
+      connectionLostEnabled,
+      connectionLostSeconds: numbers.connectionLostSeconds,
     });
+    // An unused field keeps the stored value: show that instead of the ignored text.
+    setConnectionLostSeconds(String(numbers.connectionLostSeconds));
 
     toast.success(tr('settings.saved'));
     setOpen(false);
   };
 
   const handleConnect = async () => {
+    const numbers = readNumbers(ALL_NUMBERS);
+    if (!numbers) return;
+
     try {
       const newConfig = {
         host,
-        port: parseInt(port) || 3493,
+        port: numbers.port,
         username,
         password,
         ups_name: upsName.trim()
@@ -213,32 +315,11 @@ export function SettingsModal() {
               };
       setTestResult(outcome);
 
-      await invoke("connect_nut", { config: newConfig });
+      // App's effect connects and starts polling with the saved shutdown settings.
       setConfig(newConfig);
-      setConnected(true);
-      setError(null);
-
-      try {
-        const cmds = await invoke<string[]>("list_ups_commands", { upsName: newConfig.ups_name });
-        setSupportedCommands(cmds);
-      } catch (e) {
-        console.warn("Fetch commands failed:", e);
-      }
-
-      await invoke("start_background_polling", {
-        upsName: newConfig.ups_name,
-        intervalMs: 1000,
-        shutdownConfig: {
-          enabled: shutdownEnabled,
-          batteryThreshold: parseInt(batteryThreshold) || 30,
-          runtimeThreshold: parseInt(runtimeThreshold) || 120,
-          stopType,
-          delaySeconds: parseInt(delaySeconds) || 15,
-        }
-      });
 
       if (outcome.tone === 'warn') {
-        // Monitoring is running, but keep the dialog open so the credentials can be fixed.
+        // Monitoring starts anyway, but keep the dialog open so the credentials can be fixed.
         toast.warning(outcome.text);
       } else {
         toast.success(outcome.text);
@@ -272,11 +353,13 @@ export function SettingsModal() {
 
   const handleFetchUps = async (selectedHost: string) => {
     setHost(selectedHost);
+    const numbers = readNumbers(['port']);
+    if (!numbers) return;
     setIsFetchingUps(true);
     try {
       const names = await invoke<string[]>("list_ups_on_server", {
         host: selectedHost,
-        port: parseInt(port) || 3493
+        port: numbers.port
       });
       setUpsNames(names);
       if (names.length > 0) {
@@ -301,14 +384,24 @@ export function SettingsModal() {
     }
   };
 
+  const restoreFocusAfterConfirm = (e: Event) => {
+    e.preventDefault();
+    // Also runs when the confirmation is only hidden: leave the countdown screen alone.
+    if (countdown !== null) return;
+    // While the settings dialog is open, its focus trap keeps the focus inside it.
+    const target = installButtonRef.current ?? (open ? settingsContentRef.current : settingsTriggerRef.current);
+    target?.focus();
+  };
+
   return (
+    <>
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
-        <Button variant="ghost" size="icon" className="h-7 w-7 hover:bg-muted text-muted-foreground hover:text-foreground transition-colors">
+        <Button ref={settingsTriggerRef} variant="ghost" size="icon" className="h-7 w-7 hover:bg-muted text-muted-foreground hover:text-foreground transition-colors">
           <Settings className="h-3.5 w-3.5" />
         </Button>
       </DialogTrigger>
-      <DialogContent className="sm:max-w-[550px] bg-background border-border p-0 gap-0 overflow-hidden shadow-2xl">
+      <DialogContent ref={settingsContentRef} className="sm:max-w-[550px] bg-background border-border p-0 gap-0 overflow-hidden shadow-2xl">
         <DialogHeader className="p-4 border-b border-border bg-muted/20">
           <DialogTitle className="text-sm font-bold flex items-center gap-2">
             <Settings className="h-4 w-4 text-primary" />
@@ -505,23 +598,24 @@ export function SettingsModal() {
               <div className="space-y-6">
                 <div className="flex flex-col items-center justify-center py-6 border border-dashed border-border/50 rounded-lg bg-muted/5">
                   <div className="h-12 w-12 bg-primary/10 rounded-full flex items-center justify-center mb-3">
-                    <RotateCw className={`h-6 w-6 text-primary ${updateStatus === 'checking' || updateStatus === 'downloading' ? 'animate-spin' : ''}`} />
+                    <RotateCw className={`h-6 w-6 text-primary ${updateStatus === 'checking' || updateStatus === 'downloading' || updateStatus === 'verifying' || updateStatus === 'installing' ? 'animate-spin' : ''}`} />
                   </div>
                   <h3 className="text-sm font-bold">WinNUT Client v{appVersion}</h3>
                   <p className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider mt-1">
                     {updateStatus === 'idle' && tr('update.idle')}
                     {updateStatus === 'checking' && tr('update.checking')}
                     {updateStatus === 'uptodate' && tr('update.uptodate')}
-                    {updateStatus === 'available' && tr('update.available', { version: newVersion })}
+                    {(updateStatus === 'available' || updateStatus === 'ready') && tr('update.available', { version: newVersion })}
                     {updateStatus === 'downloading' && tr('update.downloading', { progress: updateProgress })}
-                    {updateStatus === 'ready' && tr('update.ready')}
+                    {updateStatus === 'verifying' && tr('update.verifying')}
+                    {updateStatus === 'installing' && tr('update.installing')}
                     {updateStatus === 'error' && tr('update.error')}
                   </p>
                 </div>
 
                 {updateError && (
                   <div className="p-3 bg-destructive/10 border border-destructive/20 rounded text-[11px] text-destructive font-bold">
-                    {tr('update.errorDetail', { error: updateError })}
+                    {tr('update.errorDetail', { error: updateError.step ? tr(`update.step.${updateError.step}`) : updateError.message })}
                   </div>
                 )}
 
@@ -533,15 +627,9 @@ export function SettingsModal() {
                   ) : null}
 
                   {updateStatus === 'available' && (
-                    <Button onClick={installUpdate} className="w-full text-xs font-bold uppercase tracking-widest h-9 shadow-lg shadow-primary/20">
+                    <Button ref={installButtonRef} onClick={downloadUpdate} className="w-full text-xs font-bold uppercase tracking-widest h-9 shadow-lg shadow-primary/20">
                       <Download className="mr-2 h-3.5 w-3.5" />
                       {tr('update.install', { version: newVersion })}
-                    </Button>
-                  )}
-
-                  {updateStatus === 'ready' && (
-                    <Button onClick={restartApp} className="w-full text-xs font-bold uppercase tracking-widest h-9 bg-green-600 hover:bg-green-700 text-white shadow-lg shadow-green-500/20">
-                      {tr('update.restart')}
                     </Button>
                   )}
                 </div>
@@ -615,7 +703,8 @@ export function SettingsModal() {
 
                 <div className="grid grid-cols-4 items-center gap-4">
                   <Label htmlFor="port" className="text-right text-[11px] font-bold text-muted-foreground uppercase">{tr('conn.port')}</Label>
-                  <Input id="port" value={port} onChange={(e) => setPort(e.target.value)} placeholder="3493" className="col-span-3 h-8 text-[11px] bg-muted/20 border-border/50 focus:bg-background transition-all" />
+                  <Input {...numberProps('port')} placeholder="3493" className="col-span-3 h-8 text-[11px] bg-muted/20 border-border/50 focus:bg-background transition-all" />
+                  {numberError('port')}
                 </div>
                 <div className="grid grid-cols-4 items-center gap-4">
                   <Label htmlFor="username" className="text-right text-[11px] font-bold text-muted-foreground uppercase">{tr('conn.user')}</Label>
@@ -645,16 +734,18 @@ export function SettingsModal() {
                 <div className="grid grid-cols-4 items-center gap-4">
                   <Label htmlFor="rated" className="text-right text-[11px] font-bold text-muted-foreground uppercase">{tr('conn.ratedPower')}</Label>
                   <div className="col-span-3 flex items-center gap-2">
-                    <Input id="rated" value={ratedPowerInput} onChange={(e) => setRatedPowerInput(e.target.value)} placeholder={tr('conn.ratedPowerPlaceholder')} className="h-8 text-[11px] bg-muted/20 border-border/50 focus:bg-background transition-all" />
+                    <Input {...numberProps('ratedPower')} placeholder={tr('conn.ratedPowerPlaceholder')} className="h-8 text-[11px] bg-muted/20 border-border/50 focus:bg-background transition-all" />
                     <span className="text-[10px] text-muted-foreground font-bold italic">{tr('unit.watt')}</span>
                   </div>
+                  {numberError('ratedPower')}
                 </div>
                 <div className="grid grid-cols-4 items-center gap-4">
                   <Label htmlFor="runtime" className="text-right text-[11px] font-bold text-muted-foreground uppercase">{tr('conn.runtime')}</Label>
                   <div className="col-span-3 flex items-center gap-2">
-                    <Input id="runtime" value={fullLoadRuntimeInput} onChange={(e) => setFullLoadRuntimeInput(e.target.value)} placeholder={tr('conn.runtimePlaceholder')} className="h-8 text-[11px] bg-muted/20 border-border/50 focus:bg-background transition-all" />
+                    <Input {...numberProps('fullLoadRuntime')} placeholder={tr('conn.runtimePlaceholder')} className="h-8 text-[11px] bg-muted/20 border-border/50 focus:bg-background transition-all" />
                     <span className="text-[10px] text-muted-foreground font-bold italic">{tr('unit.min')}</span>
                   </div>
+                  {numberError('fullLoadRuntime')}
                 </div>
               </div>
             ) : activeTab === 'data' ? (
@@ -700,26 +791,32 @@ export function SettingsModal() {
                   />
                   <Label htmlFor="enabled" className="text-[11px] font-bold uppercase tracking-wider cursor-pointer">{tr('sd.enable')}</Label>
                 </div>
+                <div className="grid grid-cols-4 gap-4 -mt-2">
+                  <p className="col-start-2 col-span-3 text-[9px] leading-snug text-muted-foreground">{tr('sd.forcedNote')}</p>
+                </div>
 
                 <div className="grid grid-cols-4 items-center gap-4">
-                  <Label className="text-right text-[10px] font-bold text-muted-foreground leading-tight uppercase">{tr('sd.batteryLevel')}</Label>
+                  <Label htmlFor="batteryThreshold" className="text-right text-[10px] font-bold text-muted-foreground leading-tight uppercase">{tr('sd.batteryLevel')}</Label>
                   <div className="col-span-3 flex items-center gap-2">
-                    <Input value={batteryThreshold} onChange={(e) => setBatteryThreshold(e.target.value)} className="h-8 text-[11px] bg-muted/20 border-border/50" />
+                    <Input {...numberProps('batteryThreshold')} className="h-8 text-[11px] bg-muted/20 border-border/50" />
                     <span className="text-[10px] text-muted-foreground font-bold">%</span>
                   </div>
+                  {numberError('batteryThreshold')}
                 </div>
 
                 <div className="grid grid-cols-4 items-center gap-4">
-                  <Label className="text-right text-[10px] font-bold text-muted-foreground leading-tight uppercase">{tr('sd.runtimeMin')}</Label>
+                  <Label htmlFor="runtimeThreshold" className="text-right text-[10px] font-bold text-muted-foreground leading-tight uppercase">{tr('sd.runtimeMin')}</Label>
                   <div className="col-span-3 flex items-center gap-2">
-                    <Input value={runtimeThreshold} onChange={(e) => setRuntimeThreshold(e.target.value)} className="h-8 text-[11px] bg-muted/20 border-border/50" />
+                    <Input {...numberProps('runtimeThreshold')} className="h-8 text-[11px] bg-muted/20 border-border/50" />
                     <span className="text-[10px] text-muted-foreground font-bold">{tr('unit.sec')}</span>
                   </div>
+                  {numberError('runtimeThreshold')}
                 </div>
 
                 <div className="grid grid-cols-4 items-center gap-4">
-                  <Label className="text-right text-[10px] font-bold text-muted-foreground leading-tight uppercase">{tr('sd.action')}</Label>
+                  <Label htmlFor="stopType" className="text-right text-[10px] font-bold text-muted-foreground leading-tight uppercase">{tr('sd.action')}</Label>
                   <select
+                    id="stopType"
                     value={stopType}
                     onChange={(e) => setStopType(e.target.value as ShutdownType)}
                     className="col-span-3 h-8 bg-muted/20 border border-border/50 rounded-md px-2 text-[11px] font-bold focus:outline-none focus:ring-1 focus:ring-primary"
@@ -751,11 +848,35 @@ export function SettingsModal() {
                 })()}
 
                 <div className="grid grid-cols-4 items-center gap-4">
-                  <Label className="text-right text-[10px] font-bold text-muted-foreground leading-tight uppercase">{tr('sd.delay')}</Label>
+                  <Label htmlFor="delaySeconds" className="text-right text-[10px] font-bold text-muted-foreground leading-tight uppercase">{tr('sd.delay')}</Label>
                   <div className="col-span-3 flex items-center gap-2">
-                    <Input value={delaySeconds} onChange={(e) => setDelaySeconds(e.target.value)} className="h-8 text-[11px] bg-muted/20 border-border/50" />
+                    <Input {...numberProps('delaySeconds')} className="h-8 text-[11px] bg-muted/20 border-border/50" />
                     <span className="text-[10px] text-muted-foreground font-bold">{tr('unit.sec')}</span>
                   </div>
+                  {numberError('delaySeconds')}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    id="connectionLostEnabled"
+                    checked={connectionLostEnabled}
+                    onChange={(e) => setConnectionLostEnabled(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-border bg-muted checked:bg-primary"
+                  />
+                  <Label htmlFor="connectionLostEnabled" className="text-[11px] font-bold uppercase tracking-wider cursor-pointer">{tr('sd.lostEnable')}</Label>
+                </div>
+
+                <div className="grid grid-cols-4 items-center gap-4">
+                  <Label htmlFor="connectionLostSeconds" className="text-right text-[10px] font-bold text-muted-foreground leading-tight uppercase">{tr('sd.lostWait')}</Label>
+                  <div className="col-span-3 flex items-center gap-2">
+                    <Input {...numberProps('connectionLostSeconds')} disabled={!connectionLostEnabled} className="h-8 text-[11px] bg-muted/20 border-border/50" />
+                    <span className="text-[10px] text-muted-foreground font-bold">{tr('unit.sec')}</span>
+                  </div>
+                  {numberError('connectionLostSeconds')}
+                </div>
+                <div className="grid grid-cols-4 gap-4 -mt-2">
+                  <p className="col-start-2 col-span-3 text-[9px] leading-snug text-muted-foreground">{tr('sd.lostNote')}</p>
                 </div>
 
                 <div className="pt-2">
@@ -809,5 +930,33 @@ export function SettingsModal() {
         </DialogFooter>
       </DialogContent>
     </Dialog>
+
+    {/* Outside the settings dialog, so it also appears when that dialog was closed during the download. */}
+    {/* Hidden (not discarded) during a shutdown countdown: it would block the "cancel shutdown" overlay. */}
+    <Dialog open={updateStatus === 'ready' && countdown === null} onOpenChange={(next) => { if (!next) discardUpdate(); }}>
+      <DialogContent
+        className="sm:max-w-[420px]"
+        onOpenAutoFocus={(e) => { e.preventDefault(); cancelInstallRef.current?.focus(); }}
+        onCloseAutoFocus={restoreFocusAfterConfirm}
+      >
+        <DialogHeader>
+          <DialogTitle className="text-sm font-bold">{tr('update.confirm.title', { version: newVersion })}</DialogTitle>
+        </DialogHeader>
+        {updateNotes.trim() && (
+          <div className="min-w-0 space-y-1">
+            <h4 className="text-[11px] font-bold text-muted-foreground">{tr('update.confirm.notes')}</h4>
+            <div className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words rounded border border-border bg-muted/10 p-2 text-[11px]">
+              {updateNotes}
+            </div>
+          </div>
+        )}
+        <DialogDescription className="text-[11px]">{tr('update.confirm.warning')}</DialogDescription>
+        <DialogFooter className="gap-2">
+          <Button ref={cancelInstallRef} variant="outline" size="sm" onClick={discardUpdate} className="h-8 text-[11px] font-bold">{tr('settings.cancel')}</Button>
+          <Button size="sm" onClick={installUpdate} className="h-8 text-[11px] font-bold">{tr('update.confirm.install')}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+    </>
   );
 }

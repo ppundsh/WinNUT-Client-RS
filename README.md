@@ -75,10 +75,17 @@
 ## 🚀 安裝
 
 ### 下載安裝檔
-到 [Releases](https://github.com/ppundsh/WinNUT-Client-RS/releases) 頁面下載最新的 `WinNUT.Rust.Client_<版本>_x64-setup.exe`（免系統管理員權限，安裝到目前使用者）。
+到 [Releases](https://github.com/ppundsh/WinNUT-Client-RS/releases) 頁面下載最新的 `winnut-client-rs-<版本>-windows-x64-setup.exe`（免系統管理員權限，安裝到目前使用者）。
+v0.1.11（含）以前的版本，檔名為 `WinNUT.Rust.Client_<版本>_x64-setup.exe`。
 
 > v0.1.10 以前同時提供 `.msi` 與 `-setup.exe`，自動更新可能讓電腦裝了兩份（「已安裝的應用程式」出現兩個 WinNUT Rust Client）。
 > 從 v0.1.11 起只提供 `-setup.exe`，安裝時會自動移除舊的 MSI 版本（會跳出一次系統管理員確認）。
+
+### 驗證下載的檔案
+以下項目適用於 v0.1.11 之後的版本：
+
+- `SHA256SUMS.txt`：列出安裝檔、原始碼壓縮檔與 SBOM 的 SHA-256。SBOM 只含 Rust 相依套件。在 PowerShell 以 `Get-FileHash <檔案> -Algorithm SHA256` 比對。
+- 建置來源證明：`gh attestation verify <檔案> --repo ppundsh/WinNUT-Client-RS`。
 
 ### 需求
 - 一台執行中的 **NUT（Network UPS Tools）** 伺服器，例如 Raspberry Pi、Synology / QNAP NAS 或 Linux 主機。
@@ -94,15 +101,21 @@
 1.  **連線**：
     - 點齒輪圖示開啟設定。
     - 輸入 NUT 伺服器 IP、連接埠（預設 3493），以及**與伺服器上設定完全相同的 UPS 名稱**（`ups.conf`，例如 QNAP 是 `qnapups`）。可按欄位旁的伺服器按鈕列出伺服器上的 UPS 名稱。
-    - 帳號、密碼為選填，只有遠端控制指令（`INSTCMD`）才需要；只監看時留空即可。
+    - 帳號、密碼為選填，用於遠端控制指令（`INSTCMD`），以及啟用自動關機時登入 NUT 伺服器；只監看時留空即可。密碼以明文儲存在目前 Windows 使用者的應用程式資料夾，建議使用 NUT 專用的帳號與密碼。
     - 按 **「測試並連線」**。程式會實際讀取一次 UPS 資料，UPS 名稱錯誤、存取權限問題或驅動程式資料過期都會立即顯示（標題列也會出現紅色提示）。
 2.  **自動關機**：
     - 在設定中啟用「自動關機」。
     - 設定觸發門檻（例如電量低於 30% 或剩餘時間低於 120 秒）。
+    - 任一數字欄位無效時，所有設定都不會儲存，欄位下方會顯示允許的範圍；先前版本儲存的無效值，啟動時會改為預設值。
     - 選擇動作：**關機**、**休眠**或**睡眠**。
-    - 觸發時會顯示倒數視窗，可在倒數結束前取消。
+    - 觸發時會顯示倒數視窗，可在倒數結束前取消。取消後，電量與剩餘時間恢復到門檻以上之前，不會再因這兩項數值自動關機；重新啟動程式，或停用後再啟用自動關機，也會重新啟用。UPS 連續 60 秒沒有回報其中一項時，只以另一項判斷。
+    - 倒數期間若與 NUT 伺服器失去連線，倒數會繼續並執行設定的動作；電腦在倒數中睡眠過時，會等到取得新的讀值才繼續。尚未開始倒數時失去連線，預設不會自動關機。
+    - NUT 伺服器發出強制關機通知（`FSD`）時也會開始倒數，不論電量多少，也包括市電正常時以 `upsmon -c fsd` 進行的測試。這項倒數最多 5 秒，設定的延遲較短時使用設定的延遲。取消後，同一個 `FSD` 不再觸發：取消時兩項數值都在門檻以上，之後低於門檻仍會倒數；取消時已有一項低於門檻，則兩項數值都依上述取消規則處理。程式啟動、重新啟用自動關機、電腦睡眠後恢復或更換 UPS 時已存在的 `FSD` 不會觸發，也不會讓先前的倒數繼續；消失後再次出現才會觸發。
+    - **登入 NUT 伺服器**：啟用自動關機並填寫帳號、密碼時，監看期間會保持登入，主機發出 `FSD` 後會等待這台電腦，直到連線中斷或達到主機的等待上限（`HOSTSYNC`，預設 15 秒）。帳號在 `upsd.users` 中需要 `upsmon secondary` 角色（NUT 2.7 以前為 `upsmon slave`）。登入狀態顯示在儀表板的「自動化」區塊；登入被拒絕後，在伺服器上修改帳號角色時，需重新套用設定或重新啟動程式才會再次登入。沒有登入時，監看與自動關機仍正常運作，但主機不會等待這台電腦。Windows 開始關機、程式結束後，主機就不再等待，因此 UPS 停止供電的延遲仍須足夠讓 Windows 完成關機。
+    - **停電中失去連線時關機**（預設關閉）：UPS 使用電池時，與 NUT 伺服器失去連線達到等待時間（預設 60 秒）後開始倒數，適用於伺服器會在電量降到門檻前先關機的情況。網路設備若沒有接 UPS，停電時會立即失去連線。取消後，同一次停電不會再因失去連線而倒數，但電量或剩餘時間低於門檻時仍會倒數；市電恢復後再次停電，失去連線會重新觸發。
 3.  **更新**：
     - 到「設定 › 更新」檢查新版本。
+    - 安裝前依序驗證 minisign 簽章、檔案的 SHA-256 與維護者的核准簽章；任何一項不符就不安裝。
 
 </details>
 
@@ -161,16 +174,14 @@ powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -InstallMissi
 powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -Dev             # 改為啟動開發版
 ```
 
-未設定 `TAURI_SIGNING_PRIVATE_KEY` 時，會略過自動更新用的簽章檔，只產生安裝檔。
-
 ### 排查 NUT 連線問題
 
-`src-tauri/src/bin/debug_nut.rs` 會印出伺服器的原始回應：
+`src-tauri/examples/debug_nut.rs` 會印出伺服器的原始回應：
 
 ```bash
 cd src-tauri
-cargo run --bin debug_nut -- 192.168.1.10 3493 myups            # LIST UPS / LIST VAR / LIST CMD
-cargo run --bin debug_nut -- 192.168.1.10 3493 myups user pass  # 需要登入時
+cargo run --example debug_nut -- 192.168.1.10 3493 myups            # LIST UPS / LIST VAR / LIST CMD
+cargo run --example debug_nut -- 192.168.1.10 3493 myups user pass  # 需要登入時
 ```
 
 ## 🍴 關於這個 fork

@@ -1,0 +1,25 @@
+{
+  "$comment": "dev-standards project settings (docs/ds-commands.zh-TW.md). check runs with {scope} replaced by docs|core|full and must exit non-zero on failure. check and unitTest start empty in a new project and must be filled in; ds check refuses to run until check is set. profile: lite (small single-person tool, about 5 tasks at most, no parallel work: no knowledge base, task graph or board; the sheet dispatch block may be left out) or full (default when the key is missing); any other value is refused. scopes: path globs per tier; files matching no glob are full, and the highest tier wins. capacity.sessions: concurrent Claude sessions for ds task dispatch. runner.build: command line of the ds runner build action (empty = not set, the build action answers with an error). runner.actions: project actions for ds runner. Both are read from .dev-standards.json on local main.",
+  "primaryLanguage": "rust",
+  "type": "A",
+  "profile": "lite",
+  "check": "node scripts/run-checks.mjs {scope}",
+  "unitTest": "cargo test --locked --manifest-path src-tauri/Cargo.toml <filter>",
+  "scopes": {
+    "docs": [
+      "*.md",
+      "docs/**",
+      "tasks/**"
+    ],
+    "core": [
+      "src/i18n/**"
+    ]
+  },
+  "capacity": {
+    "sessions": 2
+  },
+  "runner": {
+    "build": "",
+    "actions": []
+  }
+}

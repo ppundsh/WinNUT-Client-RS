@@ -19,7 +19,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useT, hasKey, describeError } from '@/i18n';
 
 export function DashboardView() {
-  const { data, history, config, shutdownConfig, events, supportedCommands, showEmptyMetrics } = useUpsStore();
+  const { data, history, config, shutdownConfig, events, supportedCommands, showEmptyMetrics, loginState } = useUpsStore();
   const { countdown } = useShutdownMonitor();
   const tr = useT();
   const metrics = buildMetrics(data, tr, showEmptyMetrics);
@@ -37,6 +37,26 @@ export function DashboardView() {
     type === 'warning' ? tr('events.type.warning') : type === 'error' ? tr('events.type.error') : tr('events.type.info');
 
   const status = data?.status || "UNKNOWN";
+
+  const login = (() => {
+    switch (loginState?.kind) {
+      case 'loggedIn':
+        return { text: tr('info.login.loggedIn'), color: 'text-green-700 dark:text-green-400', note: null };
+      case 'noCredentials':
+        return { text: tr('info.login.noCredentials'), color: 'text-muted-foreground', note: tr('info.login.notWaited') };
+      case 'rejected':
+        return {
+          text: tr('info.login.rejected', { reason: loginState.detail }),
+          color: 'text-amber-700 dark:text-amber-400',
+          note: tr(loginState.detail === 'ACCESS-DENIED' ? 'info.login.accessDenied' : 'info.login.notWaited'),
+        };
+      case 'noAnswer':
+        return { text: tr('info.login.noAnswer'), color: 'text-amber-700 dark:text-amber-400', note: tr('info.login.notWaited') };
+      default:
+        // No event yet, 'waiting', or 'off' from a poll made before automatic shutdown was enabled.
+        return { text: tr('info.login.waiting'), color: 'text-muted-foreground', note: null };
+    }
+  })();
 
 
   return (
@@ -140,6 +160,17 @@ export function DashboardView() {
               <span className="text-[10px] text-muted-foreground">{tr('info.threshold')}</span>
               <span className="text-[10px] font-bold">{shutdownConfig.batteryThreshold}% / {shutdownConfig.runtimeThreshold}s</span>
             </div>
+            {shutdownConfig.enabled && (
+              <div className="border-b pb-0.5 border-dashed border-border/20">
+                <div className="flex justify-between gap-2">
+                  <span className="text-[10px] text-muted-foreground shrink-0">{tr('info.login')}</span>
+                  <span className={`text-[10px] font-bold text-right min-w-0 [overflow-wrap:anywhere] ${login.color}`}>{login.text}</span>
+                </div>
+                {login.note && (
+                  <p className="text-[9px] text-muted-foreground leading-snug [overflow-wrap:anywhere]">{login.note}</p>
+                )}
+              </div>
+            )}
             {countdown !== null && (
               <div className="flex justify-between gap-2 pt-1 border-b border-destructive/20">
                 <span className="text-[10px] text-destructive font-bold animate-pulse">{tr('info.countdown')}</span>

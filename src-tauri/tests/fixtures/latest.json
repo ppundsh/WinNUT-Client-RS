@@ -1,0 +1,13 @@
+{
+  "version": "1.4.2",
+  "notes": "- 修正「設定」的 \"路徑\" 判斷 \\ 反斜線\n- Fixed\ttabs, <tags> & 😀",
+  "pub_date": "2026-12-19T08:30:05Z",
+  "platforms": {
+    "windows-x86_64": {
+      "url": "https://github.com/example-owner/demo-repo/releases/download/v1.4.2/demo-app-1.4.2-windows-x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHJzaWduMiBzZWNyZXQga2V5ClJVUmdFL2ZaLy8yMFNNQ1dpNEtJUERrK2FHRk42dkdka3IycURBbnhncGV1NjFlSXVnSzlhNHBDTGF4SXpUMUt6RjZlNVUxWjlRTG1XNXNPYk9JN2QvSk5aZHkyaFRGMS9nUT0KdHJ1c3RlZCBjb21tZW50OiB0aW1lc3RhbXA6MTc5NzYzODQwMAlmaWxlOmRlbW8tYXBwLTEuNC4yLXdpbmRvd3MteDY0LXNldHVwLmV4ZQlwcmVoYXNoZWQKbGJ5YzU1TWh5N0MzeS9vMXFLUUkrbENNbmZORm5jaEY4YmFiVTRqcEdmWGRBZ2hMYWpTcjRmeDFNYjk5MFRNWURuNy8wTXZlb0hTOThwUGNsTjJDQ0E9PQo=",
+      "sha256": "4934ea065f0c380e00c35a7c8285f18359fa45de127cc7bc4c54d8b98f38b707",
+      "approval": "-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQTlNh9355aSHFjn8ZmLEjfNdoQrOgUCayaCZhsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDEACgkQixI3zXaEKzqhGQEA8ab8iXx27e3rmBr49i+M\nMtrTi7BD+zXck6/4+K+cuIQA/Rxsm4UqT53lvWoFFrLAt/zZqa0QZQFh0784GRFi\nPvQG\n=xjBO\n-----END PGP SIGNATURE-----"
+    }
+  }
+}

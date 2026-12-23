@@ -9,7 +9,6 @@ export function useUpsData() {
 
   useEffect(() => {
     const unlisten = listen<UpsData>('ups-update', (event) => {
-      console.log('Received UPS update:', event.payload);
       setUpsData(event.payload);
       setError(null);
     });

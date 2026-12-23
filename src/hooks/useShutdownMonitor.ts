@@ -1,20 +1,27 @@
 import { useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 
+export type ShutdownReason = 'values' | 'connectionLost' | 'forcedShutdown';
+
+interface ShutdownWarning {
+  seconds: number;
+  reason: ShutdownReason;
+}
+
 export function useShutdownMonitor() {
-  const [countdown, setCountdown] = useState<number | null>(null);
+  const [warning, setWarning] = useState<ShutdownWarning | null>(null);
 
   useEffect(() => {
     let unlistenWarning: (() => void) | undefined;
     let unlistenCancelled: (() => void) | undefined;
 
     const setupListeners = async () => {
-      unlistenWarning = await listen<number>('shutdown-warning', (event) => {
-        setCountdown(event.payload);
+      unlistenWarning = await listen<ShutdownWarning>('shutdown-warning', (event) => {
+        setWarning(event.payload);
       });
 
       unlistenCancelled = await listen('shutdown-cancelled', () => {
-        setCountdown(null);
+        setWarning(null);
       });
     };
 
@@ -26,5 +33,5 @@ export function useShutdownMonitor() {
     };
   }, []);
 
-  return { countdown };
+  return { countdown: warning?.seconds ?? null, reason: warning?.reason ?? null };
 }

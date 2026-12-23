@@ -151,7 +151,7 @@ Invoke-Step 'bun install' 'bun install --frozen-lockfile'
 Invoke-Step '翻譯檢查 (check:i18n)' 'bun run check:i18n'
 Invoke-Step 'TypeScript 型別檢查' 'bun x tsc --noEmit'
 if (-not $SkipTests) {
-    Invoke-Step 'cargo test' 'cd src-tauri && cargo test'
+    Invoke-Step 'cargo test' 'cd src-tauri && cargo test --locked'
 }
 
 if ($Dev) {
@@ -163,13 +163,7 @@ if ($Dev) {
 # ---------------------------------------------------------------------------------------
 # 5. Package
 # ---------------------------------------------------------------------------------------
-# Updater artifacts must be signed; without the private key, build the installers only.
-$configArg = ''
-if (-not $env:TAURI_SIGNING_PRIVATE_KEY) {
-    $configArg = '--config scripts\tauri.local.conf.json'
-    Write-Host '    未設定 TAURI_SIGNING_PRIVATE_KEY：略過自動更新簽章檔，只產生安裝檔。' -ForegroundColor DarkGray
-}
-Invoke-Step 'bun tauri build' "bun tauri build $configArg"
+Invoke-Step 'bun tauri build' 'bun tauri build -- --locked'
 
 $bundle = Join-Path $Root 'src-tauri\target\release\bundle'
 $artifacts = Get-ChildItem -Path $bundle -Recurse -Include *.msi, *-setup.exe -ErrorAction SilentlyContinue

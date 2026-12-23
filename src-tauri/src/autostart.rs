@@ -209,14 +209,14 @@ mod tests {
     use std::path::PathBuf;
 
     fn exe() -> PathBuf {
-        PathBuf::from(r"C:\Users\admin\AppData\Local\WinNUT Rust Client\ups-client.exe")
+        PathBuf::from(r"C:\Users\example\AppData\Local\WinNUT Rust Client\ups-client.exe")
     }
 
     #[test]
     fn command_is_quoted() {
         assert_eq!(
             expected_command(&exe()),
-            r#""C:\Users\admin\AppData\Local\WinNUT Rust Client\ups-client.exe" --autostart"#
+            r#""C:\Users\example\AppData\Local\WinNUT Rust Client\ups-client.exe" --autostart"#
         );
     }
 
@@ -224,8 +224,8 @@ mod tests {
     fn parses_quoted_and_legacy_unquoted_commands() {
         assert!(command_targets(&expected_command(&exe()), &exe()));
         // Old plugin format: unquoted path plus a trailing space.
-        assert!(command_targets(r"C:\Users\admin\AppData\Local\WinNUT Rust Client\ups-client.exe ", &exe()));
-        assert!(command_targets(r#""c:\users\ADMIN\appdata\local\winnut rust client\UPS-CLIENT.EXE""#, &exe()));
+        assert!(command_targets(r"C:\Users\example\AppData\Local\WinNUT Rust Client\ups-client.exe ", &exe()));
+        assert!(command_targets(r#""c:\users\EXAMPLE\appdata\local\winnut rust client\UPS-CLIENT.EXE""#, &exe()));
         assert!(!command_targets(r#""D:\build\ups-client.exe" --autostart"#, &exe()));
     }
 

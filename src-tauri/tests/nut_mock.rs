@@ -128,3 +128,87 @@ async fn silent_server_times_out_instead_of_hanging() {
     assert!(err.contains("timed out"), "{err}");
     assert!(started.elapsed() < std::time::Duration::from_secs(15));
 }
+
+/// A port that refuses connections until something listens on it.
+async fn unused_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    l.local_addr().unwrap().port()
+}
+
+#[tokio::test]
+async fn polling_connects_once_the_server_is_available() {
+    let port = unused_port().await;
+    let mut c = NutClient::new(cfg(port, None, None));
+    assert!(c.connect().await.is_err());
+    assert!(c.poll("qnapups").await.is_err());
+
+    let l = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    tokio::spawn(async move {
+        let (s, _) = l.accept().await.unwrap();
+        let (r, mut w) = s.into_split();
+        let mut lines = BufReader::new(r).lines();
+        while let Ok(Some(_)) = lines.next_line().await {
+            w.write_all(LIST_VAR.as_bytes()).await.unwrap();
+        }
+    });
+    assert_eq!(c.poll("qnapups").await.unwrap().status, "OL", "the same client");
+    assert_eq!(c.poll("qnapups").await.unwrap().status, "OL");
+}
+
+#[tokio::test]
+async fn a_poll_of_a_silent_server_ends_within_ten_seconds() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((s, _)) = l.accept().await {
+            open.push(s);
+        }
+    });
+    // Without a user the read does not end, with one the login does not.
+    let silent = |user: Option<&'static str>| async move {
+        let mut c = NutClient::new(cfg(port, user, user));
+        for _ in 0..2 {
+            let start = std::time::Instant::now();
+            assert!(c.poll("qnapups").await.is_err());
+            assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        }
+    };
+    tokio::join!(silent(None), silent(Some("admin")));
+}
+
+#[tokio::test]
+async fn a_login_without_an_answer_fails_in_time_and_leaves_no_connection() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _open = l.accept().await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let mut c = NutClient::new(cfg(port, Some("admin"), Some("123456")));
+    let start = std::time::Instant::now();
+    assert!(c.connect().await.is_err());
+    assert!(start.elapsed().as_secs() < 7, "{:?}", start.elapsed());
+    let start = std::time::Instant::now();
+    assert!(c.get_ups_data("qnapups").await.is_err());
+    assert!(start.elapsed().as_secs() < 1, "still connected");
+}
+
+#[tokio::test]
+async fn a_list_that_never_ends_is_given_up() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let _ = s.write_all(b"BEGIN LIST CMD qnapups\n").await;
+        while s.write_all(b"CMD qnapups beeper.mute\n").await.is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    });
+    let mut c = NutClient::new(cfg(port, None, None));
+    c.connect().await.unwrap();
+    let start = std::time::Instant::now();
+    assert!(c.list_ups_commands("qnapups").await.is_err());
+    assert!(start.elapsed().as_secs() < 12, "{:?}", start.elapsed());
+    assert!(c.get_ups_data("qnapups").await.is_err(), "the rest of the list is not an answer");
+}

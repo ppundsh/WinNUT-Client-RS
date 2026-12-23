@@ -1,7 +1,7 @@
 //! Raw NUT protocol dump for troubleshooting.
 //!
 //! Usage: debug_nut <host> [port] [ups_name] [user] [password]
-//!   e.g. debug_nut 192.168.137.92 3493 qnapups
+//!   e.g. debug_nut 192.168.1.10 3493 qnapups
 //!
 //! Prints the server's raw replies to LIST UPS, LIST VAR and LIST CMD so you can see
 //! exactly what the client receives. User / password are optional (only needed when the
